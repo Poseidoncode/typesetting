@@ -2,6 +2,12 @@
 
 This library provides typesetting capabilities in pure Go. It is appropriate for use in GUI applications, and is shared by multiple Go UI toolkits including [Fyne](https://fyne.io), [Gio](https://gioui.org), and [Ebitengine](https://ebitengine.org).
 
+## License
+
+Same as go-text: Unlicense or BSD 3-Clause, see [LICENSE](LICENSE). The
+go-text authors' notices are kept, and the changes are under the same terms.
+Use it under either license.
+
 ## Development cycle
 
 This project, although already used in production by UI toolkits, still evolves rapidly. As such, the library uses unstable versions v0.x.y : the required breaking changes will bump the minor version number (x); the bug fixes and performance improvements the patch number (y).
