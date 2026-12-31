@@ -475,6 +475,24 @@ func (fm *FontMap) resolveForRune(candidates []int, r rune) *font.Face {
 	return nil
 }
 
+// resolveForRuneAnywhere returns a face of any font in the database that
+// has the rune, or nil. The first font by file order wins, as the
+// database is sorted, so the answer doesn't change between runs.
+func (fm *FontMap) resolveForRuneAnywhere(r rune) *font.Face {
+	for i, fp := range fm.database {
+		if !fp.Runes.Contains(r) {
+			continue
+		}
+		face, err := fm.loadFont(fp)
+		if err != nil {
+			fm.logger.Printf("failed loading face %d: %v", i, err)
+			continue
+		}
+		return face
+	}
+	return nil
+}
+
 // returns nil if no candidates support the language `lang`
 func (fm *FontMap) resolveForLang(candidates []int, lang LangID) *font.Face {
 	for _, footprintIndex := range candidates {
@@ -547,6 +565,13 @@ func (fm *FontMap) ResolveFace(r rune) (face *font.Face) {
 	fm.logger.Printf("No font matched for aspect %v, script %s, and rune %U (%c) -> searching by script coverage only", fm.query.Aspect, fm.script, r, r)
 	scriptCandidates := fm.scriptMap[fm.script]
 	if face := fm.resolveForRune(scriptCandidates, r); face != nil {
+		return face
+	}
+
+	// Last resort before a missing-glyph box: any font that has the rune.
+	// This finds the emoji and symbol fonts, whose script is Common and
+	// which no family or script step above reaches.
+	if face := fm.resolveForRuneAnywhere(r); face != nil {
 		return face
 	}
 
