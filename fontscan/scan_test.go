@@ -150,3 +150,65 @@ func TestScanIncrementalUpdate(t *testing.T) {
 		t.Fatalf("unexpected font set: %v", fontset)
 	}
 }
+
+// copyTestFonts puts two small fonts in a fresh directory and returns it.
+func copyTestFonts(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"Amiri-Regular.ttf", "Roboto-Regular.ttf"} {
+		data, err := os.ReadFile(filepath.Join("..", "font", "testdata", name))
+		tu.AssertNoErr(t, err)
+		tu.AssertNoErr(t, os.WriteFile(filepath.Join(dir, name), data, 0o644))
+	}
+	return dir
+}
+
+// A second scan of an unchanged directory must report no change, so that
+// the cache file is not written again on every start.
+func TestScanFontFootprintsChanged(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	dir := copyTestFonts(t)
+
+	first, changed, err := scanFontFootprintsChanged(logger, nil, dir)
+	tu.AssertNoErr(t, err)
+	if !changed {
+		t.Fatal("first scan of new fonts: want changed")
+	}
+	if len(first) != 2 {
+		t.Fatalf("want 2 font files, got %d", len(first))
+	}
+
+	second, changed, err := scanFontFootprintsChanged(logger, first, dir)
+	tu.AssertNoErr(t, err)
+	if changed {
+		t.Fatal("rescan of an unchanged directory: want not changed")
+	}
+	if len(second) != len(first) {
+		t.Fatalf("want %d font files, got %d", len(first), len(second))
+	}
+
+	// a removed file changes the index even though nothing was scanned again
+	tu.AssertNoErr(t, os.Remove(filepath.Join(dir, "Roboto-Regular.ttf")))
+	third, changed, err := scanFontFootprintsChanged(logger, second, dir)
+	tu.AssertNoErr(t, err)
+	if !changed || len(third) != 1 {
+		t.Fatalf("after removing a file: changed=%v files=%d, want true and 1", changed, len(third))
+	}
+}
+
+// assertValid must find a working font among small files, and must still
+// fail when no file loads.
+func TestAssertValid(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	dir := copyTestFonts(t)
+
+	idx, _, err := scanFontFootprintsChanged(logger, nil, dir)
+	tu.AssertNoErr(t, err)
+	tu.AssertNoErr(t, idx.assertValid())
+
+	// the files are gone: no font loads any more
+	tu.AssertNoErr(t, os.RemoveAll(dir))
+	if err := idx.assertValid(); err == nil {
+		t.Fatal("want an error when no font file can be loaded")
+	}
+}

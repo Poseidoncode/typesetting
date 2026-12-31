@@ -179,13 +179,29 @@ func (sfi systemFontsIndex) flatten() fontSet {
 	return out
 }
 
-// assertValid makes sur at least one face is valid
+// assertValidMaxSize is the largest font file assertValid parses on its
+// first pass. Loading a face parses every glyph, and a large CJK font
+// takes tens of megabytes just to prove that one font works.
+const assertValidMaxSize = 2 << 20
+
+// assertValid makes sure at least one face is valid.
+//
+// It tries the small font files first, since a single working face is
+// enough and parsing a large one allocates far more than the check is
+// worth. Only if no small file loads does it fall back to every file.
 func (sfi systemFontsIndex) assertValid() error {
-	for _, file := range sfi {
-		for _, fp := range file.footprints {
-			_, err := fp.loadFromDisk()
-			if err == nil {
-				return nil
+	for _, small := range []bool{true, false} {
+		for _, file := range sfi {
+			if small {
+				if info, err := os.Stat(file.path); err != nil || info.Size() > assertValidMaxSize {
+					continue
+				}
+			}
+			for _, fp := range file.footprints {
+				_, err := fp.loadFromDisk()
+				if err == nil {
+					return nil
+				}
 			}
 		}
 	}
@@ -207,6 +223,8 @@ type footprintScanner struct {
 	previousIndex map[string]fileFootprints // reference index, to be updated
 
 	dst systemFontsIndex // accumulated footprints
+
+	rescanned bool // a file was scanned again, so the index differs from the previous one
 
 	// used to reduce allocations
 	scanBuffer
@@ -238,6 +256,7 @@ func (fa *footprintScanner) consume(path string, info os.FileInfo) error {
 	}
 
 	// do the actual scan
+	fa.rescanned = true
 
 	file, err := os.Open(path)
 	if err != nil {
@@ -287,6 +306,14 @@ func (fa *footprintScanner) consume(path string, info os.FileInfo) error {
 // already present in `currentIndex` and up to date, and directly duplicating
 // the footprint in `currentIndex`
 func scanFontFootprints(logger Logger, currentIndex systemFontsIndex, dirs ...string) (systemFontsIndex, error) {
+	idx, _, err := scanFontFootprintsChanged(logger, currentIndex, dirs...)
+	return idx, err
+}
+
+// scanFontFootprintsChanged is scanFontFootprints that also reports whether
+// the result differs from currentIndex: a file was scanned again, added or
+// removed. When it is false the cache file on disk is already up to date.
+func scanFontFootprintsChanged(logger Logger, currentIndex systemFontsIndex, dirs ...string) (systemFontsIndex, bool, error) {
 	// keep track of visited dirs to avoid double inclusions,
 	// for instance with symbolic links
 	visited := make(map[string]bool)
@@ -295,8 +322,9 @@ func scanFontFootprints(logger Logger, currentIndex systemFontsIndex, dirs ...st
 	for _, dir := range dirs {
 		err := accu.scanDirectory(logger, dir, visited)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return accu.dst, nil
+	changed := accu.rescanned || len(accu.dst) != len(currentIndex)
+	return accu.dst, changed, nil
 }

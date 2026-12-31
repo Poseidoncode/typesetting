@@ -198,10 +198,10 @@ func refreshSystemFontsIndex(logger Logger, cachePath string) (systemFontsIndex,
 	}
 	logger.Printf("using system font dirs %q", fontDirectories)
 
-	currentIndex, _ := deserializeIndexFile(cachePath)
+	currentIndex, cacheErr := deserializeIndexFile(cachePath)
 	// if an error occured (the cache file does not exists or is invalid), we start from scratch
 
-	updatedIndex, err := scanFontFootprints(logger, currentIndex, fontDirectories...)
+	updatedIndex, changed, err := scanFontFootprintsChanged(logger, currentIndex, fontDirectories...)
 	if err != nil {
 		return nil, fmt.Errorf("scanning system fonts: %s", err)
 	}
@@ -214,10 +214,13 @@ func refreshSystemFontsIndex(logger Logger, cachePath string) (systemFontsIndex,
 		return nil, fmt.Errorf("loading system fonts: %s", err)
 	}
 
-	// write back the index in the cache file
-	err = updatedIndex.serializeToFile(cachePath)
-	if err != nil {
-		return nil, fmt.Errorf("updating cache: %s", err)
+	// write back the index in the cache file, unless it is already what
+	// is on disk: rewriting it on every start allocates megabytes for nothing
+	if changed || cacheErr != nil {
+		err = updatedIndex.serializeToFile(cachePath)
+		if err != nil {
+			return nil, fmt.Errorf("updating cache: %s", err)
+		}
 	}
 
 	return updatedIndex, nil
