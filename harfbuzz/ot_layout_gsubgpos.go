@@ -922,13 +922,16 @@ func (c *otApplyContext) ligateInput(count, matchEnd int, ligGlyph gID, totalCom
 }
 
 func (c *otApplyContext) recurse(subLookupIndex uint16) bool {
-	if c.nestingLevelLeft == 0 || c.recurseFunc == nil || c.buffer.maxOps <= 0 {
-		if c.buffer.maxOps <= 0 {
-			c.buffer.maxOps--
-			return false
-		}
-		c.buffer.maxOps--
+	if c.nestingLevelLeft == 0 || c.recurseFunc == nil {
+		return false
 	}
+	// every nested lookup counts, which bounds a font whose lookups call
+	// each other many times over
+	if c.buffer.maxOps <= 0 {
+		c.buffer.maxOps--
+		return false
+	}
+	c.buffer.maxOps--
 
 	c.nestingLevelLeft--
 	ret := c.recurseFunc(c, subLookupIndex)
