@@ -158,7 +158,8 @@ func positionFinishOffsetsGPOS(font *Font, buffer *Buffer) {
 
 func applyRecurseGPOS(c *otApplyContext, lookupIndex uint16) bool {
 	gpos := c.font.face.GPOS
-	l := lookupGPOS(gpos.Lookups[lookupIndex])
+	// a pointer, so that passing it as a [layoutLookup] doesn't allocate
+	l := (*lookupGPOS)(&gpos.Lookups[lookupIndex])
 	return c.applyRecurseLookup(lookupIndex, l)
 }
 

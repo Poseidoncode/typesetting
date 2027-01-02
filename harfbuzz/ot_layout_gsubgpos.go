@@ -104,25 +104,45 @@ type wouldApplyContext struct {
 	zeroContext bool
 }
 
-// `value` interpretation is dictated by the context
-type matcherFunc = func(gid gID, value uint16) bool
-
-// interprets `value` as a Glyph
-func matchGlyph(gid gID, value uint16) bool { return gid == gID(value) }
-
-// interprets `value` as a Class
-func matchClass(class tables.ClassDef) matcherFunc {
-	return func(gid gID, value uint16) bool {
-		c, _ := class.Class(gid)
-		return uint16(c) == value
-	}
+// matcher tells whether a glyph fits a `value` of a rule, whose
+// interpretation is dictated by the context. It is a plain value and not a
+// closure, which would be allocated each time a rule is tried.
+type matcher struct {
+	kind  matcherKind
+	class tables.ClassDef   // for matcherClass
+	covs  []tables.Coverage // for matcherCoverage
 }
 
-// interprets `value` as an index in coverage array
-func matchCoverage(covs []tables.Coverage) matcherFunc {
-	return func(gid gID, value uint16) bool {
-		_, covered := covs[value].Index(gid)
+type matcherKind uint8
+
+const (
+	matcherNone     matcherKind = iota // no rule to match against
+	matcherGlyph                       // `value` is a Glyph
+	matcherClass                       // `value` is a Class
+	matcherCoverage                    // `value` is an index in coverage array
+)
+
+var matchGlyph = matcher{kind: matcherGlyph}
+
+func matchClass(class tables.ClassDef) matcher {
+	return matcher{kind: matcherClass, class: class}
+}
+
+func matchCoverage(covs []tables.Coverage) matcher {
+	return matcher{kind: matcherCoverage, covs: covs}
+}
+
+// match must not be called on a matcher of kind matcherNone.
+func (m *matcher) match(gid gID, value uint16) bool {
+	switch m.kind {
+	case matcherClass:
+		c, _ := m.class.Class(gid)
+		return uint16(c) == value
+	case matcherCoverage:
+		_, covered := m.covs[value].Index(gid)
 		return covered
+	default:
+		return gid == gID(value)
 	}
 }
 
@@ -133,7 +153,7 @@ const (
 )
 
 type otApplyContextMatcher struct {
-	matchFunc    matcherFunc
+	matcher      matcher
 	lookupProps  uint32
 	mask         GlyphMask
 	ignoreZWNJ   bool
@@ -144,7 +164,7 @@ type otApplyContextMatcher struct {
 }
 
 func (m *otApplyContextMatcher) init(c *otApplyContext, contextMatch bool) {
-	m.matchFunc = nil
+	m.matcher = matcher{}
 	m.lookupProps = c.lookupProps
 	/* Ignore ZWNJ if we are matching GPOS, or matching GSUB context and asked to. */
 	m.ignoreZWNJ = c.tableIndex == 1 || (contextMatch && c.autoZWNJ)
@@ -162,13 +182,13 @@ func (m *otApplyContextMatcher) init(c *otApplyContext, contextMatch bool) {
 	m.syllable = 0
 }
 
-func (m otApplyContextMatcher) mayMatch(info *GlyphInfo, glyphData []uint16) uint8 {
+func (m *otApplyContextMatcher) mayMatch(info *GlyphInfo, glyphData []uint16) uint8 {
 	if info.Mask&m.mask == 0 || (m.perSyllable && m.syllable != 0 && m.syllable != info.syllable) {
 		return no
 	}
 
-	if m.matchFunc != nil {
-		if m.matchFunc(gID(info.Glyph), glyphData[0]) {
+	if m.matcher.kind != matcherNone {
+		if m.matcher.match(gID(info.Glyph), glyphData[0]) {
 			return yes
 		}
 		return no
@@ -177,7 +197,7 @@ func (m otApplyContextMatcher) mayMatch(info *GlyphInfo, glyphData []uint16) uin
 	return maybe
 }
 
-func (m otApplyContextMatcher) maySkip(c *otApplyContext, info *GlyphInfo) uint8 {
+func (m *otApplyContextMatcher) maySkip(c *otApplyContext, info *GlyphInfo) uint8 {
 	if !c.checkGlyphProperty(info, m.lookupProps) {
 		return yes
 	}
@@ -211,8 +231,8 @@ func (it *skippingIterator) init(c *otApplyContext, contextMatch bool) {
 	it.matcher.init(c, contextMatch)
 }
 
-func (it *skippingIterator) setMatchFunc(matchFunc matcherFunc, glyphData []uint16) {
-	it.matcher.matchFunc = matchFunc
+func (it *skippingIterator) setMatcher(m matcher, glyphData []uint16) {
+	it.matcher.matcher = m
 	it.matchGlyphDataArray = glyphData
 	it.matchGlyphDataStart = 0
 }
@@ -345,6 +365,11 @@ type otApplyContext struct {
 	lastBaseUntil int // GPOS uses
 
 	matchPositions []int
+
+	// nestedPositions holds the [matchPositions] of the nested lookups,
+	// by depth, so that they are allocated once
+	nestedPositions [][]int
+	depth           int
 }
 
 func (c *otApplyContext) reset(tableIndex uint8, font *Font, buffer *Buffer) {
@@ -375,6 +400,7 @@ func (c *otApplyContext) reset(tableIndex uint8, font *Font, buffer *Buffer) {
 	c.lastBaseUntil = 0
 
 	ensureLen(&c.matchPositions, 8)
+	c.depth = 0
 
 	// iterContext
 	// iterInput
@@ -404,10 +430,22 @@ func (c *otApplyContext) applyRecurseLookup(lookupIndex uint16, l layoutLookup) 
 	c.setLookupProps(l.Props())
 
 	savedMatchPositions := c.matchPositions
-	var stackMatchPositions [8]int
-	c.matchPositions = stackMatchPositions[:]
+	depth := c.depth
+	if depth == len(c.nestedPositions) {
+		c.nestedPositions = append(c.nestedPositions, make([]int, 8))
+	}
+	positions := c.nestedPositions[depth]
+	positions = positions[:cap(positions)]
+	for i := range positions {
+		positions[i] = 0
+	}
+	c.matchPositions = positions[:8]
+	c.depth++
 
 	ret := l.dispatchApply(c)
+
+	c.depth--
+	c.nestedPositions[depth] = c.matchPositions // it may have grown
 
 	c.lookupIndex = savedLookupIndex
 	c.setLookupProps(savedLookupProps)
@@ -503,7 +541,7 @@ func (c *otApplyContext) randomNumber() uint32 {
 	return c.randomState
 }
 
-func (c *otApplyContext) applyRuleSet(ruleSet tables.SequenceRuleSet, match matcherFunc) bool {
+func (c *otApplyContext) applyRuleSet(ruleSet tables.SequenceRuleSet, match matcher) bool {
 	for _, rule := range ruleSet.SeqRule {
 		// the first which match is applied
 		applied := c.contextApplyLookup(rule.InputSequence, rule.SeqLookupRecords, match)
@@ -514,7 +552,7 @@ func (c *otApplyContext) applyRuleSet(ruleSet tables.SequenceRuleSet, match matc
 	return false
 }
 
-func (c *otApplyContext) applyChainRuleSet(ruleSet tables.ChainedClassSequenceRuleSet, match [3]matcherFunc) bool {
+func (c *otApplyContext) applyChainRuleSet(ruleSet tables.ChainedClassSequenceRuleSet, match *[3]matcher) bool {
 	for i, rule := range ruleSet.ChainedSeqRules {
 
 		if debugMode {
@@ -530,7 +568,7 @@ func (c *otApplyContext) applyChainRuleSet(ruleSet tables.ChainedClassSequenceRu
 }
 
 // `input` starts with second glyph (`inputCount` = len(input)+1)
-func (c *otApplyContext) contextApplyLookup(input []uint16, lookupRecord []tables.SequenceLookupRecord, lookupContext matcherFunc) bool {
+func (c *otApplyContext) contextApplyLookup(input []uint16, lookupRecord []tables.SequenceLookupRecord, lookupContext matcher) bool {
 	if len(input)+1 > maxContextLength {
 		return false
 	}
@@ -549,7 +587,7 @@ func (c *otApplyContext) contextApplyLookup(input []uint16, lookupRecord []table
 //
 // lookupsContexts : backtrack, input, lookahead
 func (c *otApplyContext) chainContextApplyLookup(backtrack, input, lookahead []uint16,
-	lookupRecord []tables.SequenceLookupRecord, lookupContexts [3]matcherFunc,
+	lookupRecord []tables.SequenceLookupRecord, lookupContexts *[3]matcher,
 ) bool {
 	if len(input)+1 > maxContextLength {
 		return false
@@ -598,7 +636,7 @@ func (c *wouldApplyContext) wouldApplyLookupContext3(data tables.SequenceContext
 	return c.wouldMatchInput(covIndices, matchCoverage(data.Coverages))
 }
 
-func (c *wouldApplyContext) wouldApplyRuleSet(ruleSet tables.SequenceRuleSet, match matcherFunc) bool {
+func (c *wouldApplyContext) wouldApplyRuleSet(ruleSet tables.SequenceRuleSet, match matcher) bool {
 	for _, rule := range ruleSet.SeqRule {
 		if c.wouldMatchInput(rule.InputSequence, match) {
 			return true
@@ -607,7 +645,7 @@ func (c *wouldApplyContext) wouldApplyRuleSet(ruleSet tables.SequenceRuleSet, ma
 	return false
 }
 
-func (c *wouldApplyContext) wouldApplyChainRuleSet(ruleSet tables.ChainedSequenceRuleSet, inputMatch matcherFunc) bool {
+func (c *wouldApplyContext) wouldApplyChainRuleSet(ruleSet tables.ChainedSequenceRuleSet, inputMatch matcher) bool {
 	for _, rule := range ruleSet.ChainedSeqRules {
 		if c.wouldApplyChainLookup(rule.BacktrackSequence, rule.InputSequence, rule.LookaheadSequence, inputMatch) {
 			return true
@@ -638,7 +676,7 @@ func (c *wouldApplyContext) wouldApplyLookupChainedContext3(data tables.ChainedS
 
 // `input` starts with second glyph (`inputCount` = len(input)+1)
 // only the input lookupsContext is needed
-func (c *wouldApplyContext) wouldApplyChainLookup(backtrack, input, lookahead []uint16, inputLookupContext matcherFunc) bool {
+func (c *wouldApplyContext) wouldApplyChainLookup(backtrack, input, lookahead []uint16, inputLookupContext matcher) bool {
 	contextOk := true
 	if c.zeroContext {
 		contextOk = len(backtrack) == 0 && len(lookahead) == 0
@@ -647,13 +685,13 @@ func (c *wouldApplyContext) wouldApplyChainLookup(backtrack, input, lookahead []
 }
 
 // `input` starts with second glyph (`count` = len(input)+1)
-func (c *wouldApplyContext) wouldMatchInput(input []uint16, matchFunc matcherFunc) bool {
+func (c *wouldApplyContext) wouldMatchInput(input []uint16, m matcher) bool {
 	if len(c.glyphs) != len(input)+1 {
 		return false
 	}
 
 	for i, glyph := range input {
-		if !matchFunc(gID(c.glyphs[i+1]), glyph) {
+		if !m.match(gID(c.glyphs[i+1]), glyph) {
 			return false
 		}
 	}
@@ -662,7 +700,7 @@ func (c *wouldApplyContext) wouldMatchInput(input []uint16, matchFunc matcherFun
 }
 
 // `input` starts with second glyph (`inputCount` = len(input)+1)
-func (c *otApplyContext) matchInput(input []uint16, matchFunc matcherFunc) (_ bool, endPosition int, totalComponentCount uint8) {
+func (c *otApplyContext) matchInput(input []uint16, m matcher) (_ bool, endPosition int, totalComponentCount uint8) {
 	buffer := c.buffer
 	count := len(input) + 1
 	if count == 1 {
@@ -677,7 +715,7 @@ func (c *otApplyContext) matchInput(input []uint16, matchFunc matcherFunc) (_ bo
 	}
 	skippyIter := &c.iterInput
 	skippyIter.reset(buffer.idx)
-	skippyIter.setMatchFunc(matchFunc, input)
+	skippyIter.setMatcher(m, input)
 
 	/*
 	* This is perhaps the trickiest part of OpenType...  Remarks:
@@ -898,14 +936,14 @@ func (c *otApplyContext) recurse(subLookupIndex uint16) bool {
 	return ret
 }
 
-func (c *otApplyContext) matchBacktrack(backtrack []uint16, matchFunc matcherFunc) (_ bool, matchStart int) {
+func (c *otApplyContext) matchBacktrack(backtrack []uint16, m matcher) (_ bool, matchStart int) {
 	if len(backtrack) == 0 {
 		return true, c.buffer.backtrackLen()
 	}
 
 	skippyIter := &c.iterContext
 	skippyIter.resetBack(c.buffer.backtrackLen())
-	skippyIter.setMatchFunc(matchFunc, backtrack)
+	skippyIter.setMatcher(m, backtrack)
 
 	for i := 0; i < len(backtrack); i++ {
 		if ok, unsafeFrom := skippyIter.prev(); !ok {
@@ -916,14 +954,14 @@ func (c *otApplyContext) matchBacktrack(backtrack []uint16, matchFunc matcherFun
 	return true, skippyIter.idx
 }
 
-func (c *otApplyContext) matchLookahead(lookahead []uint16, matchFunc matcherFunc, startIndex int) (_ bool, endIndex int) {
+func (c *otApplyContext) matchLookahead(lookahead []uint16, m matcher, startIndex int) (_ bool, endIndex int) {
 	if len(lookahead) == 0 {
 		return true, startIndex
 	}
 
 	skippyIter := &c.iterContext
 	skippyIter.reset(startIndex - 1)
-	skippyIter.setMatchFunc(matchFunc, lookahead)
+	skippyIter.setMatcher(m, lookahead)
 
 	for i := 0; i < len(lookahead); i++ {
 		if ok, unsafeTo := skippyIter.next(); !ok {
@@ -1099,7 +1137,7 @@ func (c *otApplyContext) applyLookupChainedContext1(data tables.ChainedSequenceC
 		return false
 	}
 	ruleSet := data.ChainedSeqRuleSet[index]
-	return c.applyChainRuleSet(ruleSet, [3]matcherFunc{matchGlyph, matchGlyph, matchGlyph})
+	return c.applyChainRuleSet(ruleSet, &[3]matcher{matchGlyph, matchGlyph, matchGlyph})
 }
 
 func (c *otApplyContext) applyLookupChainedContext2(data tables.ChainedSequenceContextFormat2, _ int, glyphID GID) bool {
@@ -1108,7 +1146,7 @@ func (c *otApplyContext) applyLookupChainedContext2(data tables.ChainedSequenceC
 	if int(class) < len(data.ChainedClassSeqRuleSet) {
 		ruleSet = data.ChainedClassSeqRuleSet[class]
 	}
-	return c.applyChainRuleSet(ruleSet, [3]matcherFunc{
+	return c.applyChainRuleSet(ruleSet, &[3]matcher{
 		matchClass(data.BacktrackClassDef), matchClass(data.InputClassDef), matchClass(data.LookaheadClassDef),
 	})
 }
@@ -1116,7 +1154,7 @@ func (c *otApplyContext) applyLookupChainedContext2(data tables.ChainedSequenceC
 func (c *otApplyContext) applyLookupChainedContext3(data tables.ChainedSequenceContextFormat3, _ int) bool {
 	lB, lI, lL := len(data.BacktrackCoverages), len(data.InputCoverages), len(data.LookaheadCoverages)
 	return c.chainContextApplyLookup(get1N(&c.indices, 0, lB), get1N(&c.indices, 1, lI), get1N(&c.indices, 0, lL),
-		data.SeqLookupRecords, [3]matcherFunc{
+		data.SeqLookupRecords, &[3]matcher{
 			matchCoverage(data.BacktrackCoverages), matchCoverage(data.InputCoverages), matchCoverage(data.LookaheadCoverages),
 		})
 }

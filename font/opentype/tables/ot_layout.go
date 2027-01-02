@@ -491,10 +491,15 @@ func parseValueRecord(format ValueFormat, data []byte, offset int) (out ValueRec
 	if size == 0 {        // return early
 		return out, offset, nil
 	}
-	// start by parsing the list of values
-	values, err := ParseUint16s(data[offset:], size)
-	if err != nil {
-		return out, 0, fmt.Errorf("invalid value record: %s", err)
+	// start by parsing the list of values, into an array to avoid
+	// allocating for each record : a format has at most 16 fields
+	src := data[offset:]
+	if L := len(src); L < 2*size {
+		return out, 0, fmt.Errorf("invalid value record: EOF: expected length: %d, got %d", 2*size, L)
+	}
+	var values [16]uint16
+	for i := range values[:size] {
+		values[i] = binary.BigEndian.Uint16(src[2*i:])
 	}
 	// follow the order
 	cursor := 0
@@ -555,6 +560,13 @@ func parseValueRecord(format ValueFormat, data []byte, offset int) (out ValueRec
 type pairValueRecords struct {
 	data       []byte // start with the item count
 	fmt1, fmt2 ValueFormat
+}
+
+// secondGlyph only reads the glyph of the record at [index],
+// and panics if it is out of range
+func (ps pairValueRecords) secondGlyph(index int) GlyphID {
+	recLen := 1 + ps.fmt1.size() + ps.fmt2.size()
+	return GlyphID(binary.BigEndian.Uint16(ps.data[2+2*index*recLen:]))
 }
 
 // panic if index is out of range
